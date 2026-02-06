@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>LTV Inverse Calculator</title>
+    <style>
+        * { box-sizing: border-box; }
+        body {
+            font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif;
+            margin: 0; padding: 0;
+            background: #1a1a2e; color: #e0e0e0;
+        }
+        .container { display: flex; min-height: 100vh; }
+        .sidebar {
+            width: 360px; padding: 35px;
+            background: #16213e;
+            box-shadow: 2px 0 5px rgba(0,0,0,0.3);
+            overflow-y: auto; max-height: 100vh;
+        }
+        .main { flex: 1; padding: 35px; overflow-x: auto; }
+        h1 { margin-top: 0; color: #f39c12; font-size: 1.6em; }
+        h2 { font-size: 0.85em; color: #a0a0a0; margin: 12px 0 6px 0; font-weight: 600; }
+        p { color: #888; line-height: 1.4; font-size: 0.9em; }
+        select, input[type="number"] {
+            width: 100%; padding: 8px 10px;
+            border: 1px solid #333; border-radius: 4px;
+            font-size: 13px; background: #0f0f23; color: #e0e0e0;
+        }
+        select:focus, input:focus { outline: none; border-color: #f39c12; }
+        .radio-group { display: flex; gap: 15px; margin-top: 5px; }
+        .radio-group label { display: flex; align-items: center; gap: 5px; cursor: pointer; font-size: 13px; }
+        .section-divider { border-top: 1px solid #333; margin: 20px 0; padding-top: 8px; }
+        table {
+            width: 100%; max-width: 900px; border-collapse: collapse;
+            background: #16213e; box-shadow: 0 1px 3px rgba(0,0,0,0.3);
+            border-radius: 4px; overflow: hidden;
+        }
+        th, td { padding: 10px 14px; text-align: left; border-bottom: 1px solid #1a1a2e; }
+        th { background: #0f0f23; font-weight: 600; color: #888; }
+        tr.section-header td { background: #0f3460; font-weight: 600; color: #f39c12; }
+        tr.subsection-header td { background: #1a1a2e; font-weight: 600; color: #3498db; }
+        tr.output-highlight td { background: #1e4620; font-weight: 500; }
+        tr.warning td { background: #4a3000; }
+        tr.danger td { background: #4a1010; }
+        @keyframes flash { 0% { background-color: #f39c12; color: #000; } 100% { background-color: #3d2914; color: inherit; } }
+        .flash { animation: flash 1.5s ease-out forwards; }
+        .changed { background-color: #3d2914; }
+        .loading { text-align: center; padding: 50px; color: #888; }
+        @media (max-width: 900px) { .container { flex-direction: column; } .sidebar { width: 100%; max-height: none; } }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <div class="sidebar">
+            <h1>⚡ LTV Inverse Calculator</h1>
+            <p>Infers risk probabilities from given LTVs using historical BTC price volatility.</p>
+            <p>Shows chances of margin call, liquidation, and loss at various time horizons.</p>
+
+            <h2>Loan APR (no fees):</h2>
+            <select id="loan-apr"></select>
+
+            <div class="section-divider"></div>
+
+            <h2>Initial LTV/CVL:</h2>
+            <input type="number" id="initial-val" value="0.625" step="0.01">
+
+            <h2>Margin Call LTV/CVL:</h2>
+            <input type="number" id="margin-call-val" value="0.74" step="0.01">
+
+            <h2>Liquidation LTV/CVL:</h2>
+            <input type="number" id="liquidation-val" value="0.80" step="0.01">
+
+            <h2>Use LTV or CVL?</h2>
+            <div class="radio-group">
+                <label><input type="radio" name="ltv-cvl" value="ltv" checked> LTV</label>
+                <label><input type="radio" name="ltv-cvl" value="cvl"> CVL</label>
+            </div>
+
+            <div class="section-divider"></div>
+
+            <h2>Time Horizon (samples):</h2>
+            <select id="time-horizon">
+                <option value="30">30</option>
+                <option value="60">60</option>
+                <option value="90">90</option>
+                <option value="100" selected>100</option>
+                <option value="120">120</option>
+                <option value="200">200</option>
+                <option value="365">365</option>
+            </select>
+        </div>
+
+        <div class="main">
+            <div id="output" class="loading">Loading BTC price data...</div>
+        </div>
+    </div>
+
+    <script>
+        let btcData = [];
+        let previousValues = {};
+        let changedKeys = new Set();
+
+        // Populate APR dropdown
+        const aprSel = document.getElementById('loan-apr');
+        for (let r = 0.05; r <= 0.25; r += 0.005) {
+            const opt = document.createElement('option');
+            opt.value = r.toFixed(3); opt.textContent = (r * 100).toFixed(2) + '%';
+            if (Math.abs(r - 0.10) < 0.001) opt.selected = true;
+            aprSel.appendChild(opt);
+        }
+
+        function formatPct(val, dec = 2) { return (val * 100).toFixed(dec) + '%'; }
+
+        // Calculate log returns for a given shift (in days)
+        function calcLogReturns(closes, shift) {
+            const returns = [];
+            for (let i = 0; i < closes.length - shift; i++) {
+                const logRet = Math.log(closes[i + shift] / closes[i]);
+                returns.push(logRet);
+            }
+            return returns;
+        }
+
+        // Percentile of score (what percentile is value at?)
+        function percentileOfScore(arr, value) {
+            const sorted = [...arr].sort((a, b) => a - b);
+            let count = 0;
+            for (const v of sorted) {
+                if (v < value) count++;
+            }
+            return count / sorted.length;
+        }
+
+        // Mean of values below threshold
+        function meanBelow(arr, threshold) {
+            const below = arr.filter(x => x < threshold);
+            if (below.length === 0) return 0;
+            return below.reduce((a, b) => a + b, 0) / below.length;
+        }
+
+        function calculate() {
+            if (btcData.length === 0) return;
+
+            const closes = btcData.map(d => d.close);
+            const loanApr = parseFloat(document.getElementById('loan-apr').value);
+            const useLtv = document.querySelector('input[name="ltv-cvl"]:checked').value === 'ltv';
+            const timeHorizon = parseInt(document.getElementById('time-horizon').value);
+
+            let initialVal = parseFloat(document.getElementById('initial-val').value);
+            let marginCallVal = parseFloat(document.getElementById('margin-call-val').value);
+            let liquidationVal = parseFloat(document.getElementById('liquidation-val').value);
+
+            // Convert to CVL if using LTV
+            const initialCvl = useLtv ? 1 / initialVal : initialVal;
+            const marginCallCvl = useLtv ? 1 / marginCallVal : marginCallVal;
+            const liquidationCvl = useLtv ? 1 / liquidationVal : liquidationVal;
+
+            const initialLtv = 1 / initialCvl;
+            const marginCallLtv = 1 / marginCallCvl;
+            const liquidationLtv = 1 / liquidationCvl;
+
+            // Spreads between CVL levels (as log returns)
+            const initToMcSpread = initialCvl - marginCallCvl;
+            const mcToLiqSpread = marginCallCvl - liquidationCvl;
+            const liqToAprSpread = liquidationCvl - 1 - loanApr;
+
+            // Time periods
+            const initToMcPeriods = [
+                { label: '1-week', days: 7 },
+                { label: '2-weeks', days: 14 },
+                { label: '3-weeks', days: 21 },
+                { label: '1-month', days: 28 },
+                { label: '3-months', days: 84 },
+                { label: '6-months', days: 168 },
+                { label: '1-year', days: 336 }
+            ];
+
+            const mcToLiqPeriods = [
+                { label: '1-day', days: 1 },
+                { label: '3-days', days: 3 },
+                { label: '1-week', days: 7 }
+            ];
+
+            const liqToAprPeriods = [
+                { label: '1-day', days: 1 },
+                { label: '3-days', days: 3 },
+                { label: '1-week', days: 7 }
+            ];
+
+            const rows = [
+                { type: 'section', label: 'Implied Risk from LTVs' },
+                { type: 'section', label: 'Inputs' },
+                { field: 'Loan APR (no fees)', value: formatPct(loanApr), key: 'loanApr' },
+                { type: 'empty' },
+                { type: 'subsection', label: 'CVLs' },
+                { field: 'Initial CVL', value: formatPct(initialCvl, 0), key: 'initialCvl' },
+                { field: 'Margin Call CVL', value: formatPct(marginCallCvl, 0), key: 'marginCallCvl' },
+                { field: 'Liquidation CVL', value: formatPct(liquidationCvl, 0), key: 'liquidationCvl' },
+                { type: 'empty' },
+                { type: 'subsection', label: 'LTVs' },
+                { field: 'Initial LTV', value: formatPct(initialLtv, 0), key: 'initialLtv' },
+                { field: 'Margin Call LTV', value: formatPct(marginCallLtv, 0), key: 'marginCallLtv' },
+                { field: 'Liquidation LTV', value: formatPct(liquidationLtv, 0), key: 'liquidationLtv' },
+                { type: 'empty' },
+                { field: 'Time Horizon', value: timeHorizon + ' samples', key: 'timeHorizon' },
+                { type: 'empty' },
+                { type: 'section', label: 'Outputs - Using VaR' },
+                { type: 'subsection', label: 'Initial to first Margin Call' },
+            ];
+
+            // VaR: Initial to MC
+            for (const period of initToMcPeriods) {
+                const returns = calcLogReturns(closes, period.days).slice(-timeHorizon);
+                const prob = percentileOfScore(returns, -initToMcSpread);
+                const riskClass = prob > 0.1 ? 'danger' : prob > 0.05 ? 'warning' : '';
+                rows.push({ field: `   ${period.label}`, value: formatPct(prob) + ' chance of MC', key: `var_mc_${period.label}`, riskClass });
+            }
+
+            rows.push({ type: 'empty' });
+            rows.push({ type: 'subsection', label: 'Margin Call to Liquidation' });
+
+            // VaR: MC to Liquidation
+            for (const period of mcToLiqPeriods) {
+                const returns = calcLogReturns(closes, period.days).slice(-timeHorizon);
+                const prob = percentileOfScore(returns, -mcToLiqSpread);
+                const riskClass = prob > 0.1 ? 'danger' : prob > 0.05 ? 'warning' : '';
+                rows.push({ field: `   ${period.label}`, value: formatPct(prob) + ' chance of Liq', key: `var_liq_${period.label}`, riskClass });
+            }
+
+            rows.push({ type: 'empty' });
+            rows.push({ type: 'subsection', label: 'Liquidation to Execution (loss risk)' });
+
+            // VaR: Liq to APR
+            for (const period of liqToAprPeriods) {
+                const returns = calcLogReturns(closes, period.days).slice(-timeHorizon);
+                const prob = percentileOfScore(returns, -liqToAprSpread);
+                const riskClass = prob > 0.05 ? 'danger' : prob > 0.02 ? 'warning' : '';
+                rows.push({ field: `   ${period.label}`, value: formatPct(prob) + ' chance of loss', key: `var_loss_${period.label}`, riskClass });
+            }
+
+            rows.push({ type: 'empty' });
+            rows.push({ type: 'section', label: 'Outputs - Using CVaR' });
+            rows.push({ type: 'subsection', label: 'Initial to first Margin Call' });
+
+            // CVaR: Initial to MC
+            for (const period of initToMcPeriods) {
+                const returns = calcLogReturns(closes, period.days).slice(-timeHorizon);
+                const var_ = -initToMcSpread;
+                const cvar = meanBelow(returns, var_);
+                const prob = cvar ? percentileOfScore(returns, cvar) : 0;
+                const riskClass = prob > 0.1 ? 'danger' : prob > 0.05 ? 'warning' : '';
+                rows.push({ field: `   ${period.label}`, value: formatPct(prob) + ' chance of MC', key: `cvar_mc_${period.label}`, riskClass });
+            }
+
+            rows.push({ type: 'empty' });
+            rows.push({ type: 'subsection', label: 'Margin Call to Liquidation' });
+
+            // CVaR: MC to Liq
+            for (const period of mcToLiqPeriods) {
+                const returns = calcLogReturns(closes, period.days).slice(-timeHorizon);
+                const var_ = -mcToLiqSpread;
+                const cvar = meanBelow(returns, var_);
+                const prob = cvar ? percentileOfScore(returns, cvar) : 0;
+                const riskClass = prob > 0.1 ? 'danger' : prob > 0.05 ? 'warning' : '';
+                rows.push({ field: `   ${period.label}`, value: formatPct(prob) + ' chance of Liq', key: `cvar_liq_${period.label}`, riskClass });
+            }
+
+            rows.push({ type: 'empty' });
+            rows.push({ type: 'subsection', label: 'Liquidation to Execution (loss risk)' });
+
+            // CVaR: Liq to APR
+            for (const period of liqToAprPeriods) {
+                const returns = calcLogReturns(closes, period.days).slice(-timeHorizon);
+                const var_ = -liqToAprSpread;
+                const cvar = meanBelow(returns, var_);
+                const prob = cvar ? percentileOfScore(returns, cvar) : 0;
+                const riskClass = prob > 0.05 ? 'danger' : prob > 0.02 ? 'warning' : '';
+                rows.push({ field: `   ${period.label}`, value: formatPct(prob) + ' chance of loss', key: `cvar_loss_${period.label}`, riskClass });
+            }
+
+            // Build table
+            let html = '<table><tbody>';
+            for (const row of rows) {
+                if (row.type === 'section') {
+                    html += `<tr class="section-header"><td colspan="2">${row.label}</td></tr>`;
+                } else if (row.type === 'subsection') {
+                    html += `<tr class="subsection-header"><td colspan="2">${row.label}</td></tr>`;
+                } else if (row.type === 'empty') {
+                    html += '<tr><td>&nbsp;</td><td></td></tr>';
+                } else {
+                    const justChanged = previousValues[row.key] && previousValues[row.key] !== row.value;
+                    if (justChanged) changedKeys.add(row.key);
+                    const cellClass = justChanged ? 'flash' : (changedKeys.has(row.key) ? 'changed' : '');
+                    const rowClass = row.riskClass ? ` class="${row.riskClass}"` : '';
+                    const cellAttr = cellClass ? ` class="${cellClass}"` : '';
+                    html += `<tr${rowClass}><td>${row.field}</td><td${cellAttr}>${row.value}</td></tr>`;
+                    previousValues[row.key] = row.value;
+                }
+            }
+            html += '</tbody></table>';
+
+            document.getElementById('output').innerHTML = html;
+        }
+
+        // Load data
+        fetch('btc_data.json')
+            .then(r => r.json())
+            .then(data => {
+                btcData = data;
+                calculate();
+                document.querySelectorAll('select, input').forEach(el => {
+                    el.addEventListener('change', calculate);
+                    el.addEventListener('input', calculate);
+                });
+            })
+            .catch(err => {
+                document.getElementById('output').innerHTML = '<p style="color: #e74c3c;">Error loading data: ' + err.message + '</p>';
+            });
+    </script>
+</body>
+</html>
